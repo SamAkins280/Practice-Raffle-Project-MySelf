@@ -1,0 +1,194 @@
+// Layout of Contract:
+// version
+// imports
+// errors
+// interfaces, libraries, contracts
+// Type declarations
+// State variables
+// Events
+// Modifiers
+// Functions
+
+// Layout of Functions:
+// constructor
+// receive function (if exists)
+// fallback function (if exists)
+// external
+// public
+// internal
+// private
+// view & pure functions
+
+//SPDX-License-Identifier: MIT
+
+pragma solidity 0.8.19;
+
+import {VRFConsumerBaseV2Plus} from "@chainlink/contracts@1.1.1/src/v0.8/vrf/dev/VRFConsumerBaseV2Plus.sol";
+import {VRFV2PlusClient} from "@chainlink/contracts@1.1.1/src/v0.8/vrf/dev/libraries/VRFV2PlusClient.sol";
+
+contract Raffle is VRFConsumerBaseV2Plus {
+    // Errors
+    error Raffle__NotEnoughEthSendMore();
+    error Raffle__UpKeepNotNeeded(uint256 currentBalance, uint256 numPlayers, uint256 raffleState);
+    error Raffle__TransferFailed();
+
+    // Type Variables
+    enum RaffleState {
+        OPEN,
+        CALCULATING
+    }
+
+    /* Chainlink VRF variables */
+    uint256 private immutable i_subscriptionId;
+    uint32 private immutable i_callbackGasLimit;
+    bytes32 private immutable i_gasLane;
+    uint16 private constant REQUEST_CONFIRMATIONS = 3;
+    uint32 private constant NUM_WORDS = 1;
+
+    /* Lottery State variables */
+    uint256 private immutable i_entranceFee;
+    uint256 private immutable i_interval;
+    address payable[] private s_players;
+    RaffleState private s_raffleState;
+    uint256 private s_lastTimeStamp;
+    address private s_recentWinner;
+
+    /* Events */
+    event RaffleEnter(address indexed player);
+    event WinnerPicked(address indexed winner);
+    event RequestRaffleId(uint256 indexed requestId);
+
+    /**
+     * FUNCTIONS
+     */
+    constructor(
+        uint256 entranceFee,
+        uint256 interval,
+        uint256 subscriptionId,
+        bytes32 gasLane, //keyHash
+        uint32 callbackGasLimit,
+        address vrfCoordinatorV2
+    ) VRFConsumerBaseV2Plus(vrfCoordinatorV2) {
+        i_entranceFee = entranceFee;
+        s_raffleState = RaffleState.OPEN;
+        s_lastTimeStamp = block.timestamp;
+        i_interval = interval;
+        i_subscriptionId = subscriptionId;
+        i_gasLane = gasLane; //keyHash
+        i_callbackGasLimit = callbackGasLimit;
+    }
+
+    // ENTER RAFFLE
+    function enterRaffle() public payable {
+        if (msg.value < i_entranceFee) {
+            revert Raffle__NotEnoughEthSendMore();
+        }
+
+        s_players.push(payable(msg.sender));
+        //Emit an event when a player enters the raffle
+        emit RaffleEnter(msg.sender);
+    }
+    /**
+     * @dev This is the function that the Chainlink Keeper nodes call
+     * they look for `upkeepNeeded` to return True.
+     * the following should be true for this to return true:
+     * 1. The lottery is open.
+     * 2. The lottery has players.
+     * 3. The contract has ETH.
+     * 4. Implicity, your subscription is funded with LINK.
+     * 5. Enough time has passed since the last time
+     *    we picked a winner
+     */
+    // checkUpKeep automate call to our sc
+
+    function checkUpKeep(bytes memory /* checkData */ )
+        public
+        view
+        returns (bool upkeepNeeded, bytes memory /* performData */ )
+    {
+        bool isOpen = RaffleState.OPEN == s_raffleState;
+        bool hasPlayers = s_players.length > 0;
+        bool hasBalance = address(this).balance > 0;
+        bool timeHasPassed = (block.timestamp - s_lastTimeStamp) > i_interval;
+        upkeepNeeded = isOpen && hasPlayers && hasBalance && timeHasPassed;
+        return (upkeepNeeded, "0x0");
+    }
+
+    /**
+     * @dev Once `checkUpkeep` is returning `true`, this function is called
+     * and it kicks off a Chainlink VRF call to get a random number
+     *     for the winner.
+     */
+    function performUpKeep(bytes calldata /* performData */ ) external {
+        (bool upKeepNeeded,) = checkUpKeep("");
+
+        if (!upKeepNeeded) {
+            revert Raffle__UpKeepNotNeeded(address(this).balance, s_players.length, uint256(s_raffleState));
+        }
+
+        s_raffleState = RaffleState.CALCULATING;
+
+        // Will revert if subscription is not set and funded.
+        uint256 requestId = s_vrfCoordinator.requestRandomWords(
+            VRFV2PlusClient.RandomWordsRequest({
+                keyHash: i_gasLane,
+                subId: i_subscriptionId,
+                requestConfirmations: REQUEST_CONFIRMATIONS,
+                callbackGasLimit: i_callbackGasLimit,
+                numWords: NUM_WORDS,
+                extraArgs: VRFV2PlusClient._argsToBytes(
+                    // Set nativePayment to true to pay for VRF requests
+                    // with Sepolia ETH instead of LINK
+                VRFV2PlusClient.ExtraArgsV1({nativePayment: false})
+                )
+            })
+        );
+        emit RequestRaffleId(requestId);
+    }
+
+    /**
+     * This function that make use of the random Words generated by
+     *  perform UpKeep, pick a winner and send money to the random
+     *  winner
+     */
+    function fulfillRandomWords(uint256, /* requestId */ uint256[] calldata randomWords) internal override {
+        uint256 indexOfWinner = randomWords[0] % s_players.length;
+        address payable recentWinner = s_players[indexOfWinner];
+        s_recentWinner = recentWinner;
+        // Reset the array of players
+        s_players = new address payable[](0);
+        s_raffleState = RaffleState.OPEN;
+        s_lastTimeStamp = block.timestamp;
+
+        // Announce the winner
+        emit WinnerPicked(recentWinner);
+
+        // Transfer the balance to the winner
+        (bool success,) = recentWinner.call{value: address(this).balance}("");
+        // if transfer wasn't successful, revert
+        if (!success) {
+            revert Raffle__TransferFailed();
+        }
+    }
+
+    // Getter Functions
+    function getPlayerByIndex(uint256 index) public view returns(address) {
+        return s_players[index];
+    }
+
+    function getPlayerArray() public view returns(address payable[] memory) {
+        return s_players;
+    }
+
+    function getRaffleState() public view returns(RaffleState) {
+        return s_raffleState;
+    }
+
+    function getRecentWinner() public view returns(address) {
+        return s_recentWinner;
+    }
+
+    function getLastTimeStamp() public view returns(uint256) {
+        return s_lastTimeStamp;
+    }
+}
